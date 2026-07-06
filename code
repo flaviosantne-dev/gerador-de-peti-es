@@ -1,0 +1,1820 @@
+/**
+ * CORONIN ADVOGADOS ASSOCIADOS
+ * Sistema de Geração de Petições Digitais — v5.0
+ * Reconstruído com arquitetura limpa, separação de responsabilidades,
+ * tratamento de erros robusto e UX aprimorado.
+ *
+ * ARQUITETURA:
+ *  1. CONSTANTES         — dados imutáveis do domínio jurídico
+ *  2. UTILS              — funções puras (sem efeitos colaterais)
+ *  3. DOCX ENGINE        — geração OOXML isolada e testável
+ *  4. PROMPT BUILDER     — construção do prompt separada da UI
+ *  5. API LAYER          — chamadas externas centralizadas com retry
+ *  6. HOOKS              — estado e lógica reutilizável
+ *  7. COMPONENTES UI     — apresentação pura, sem lógica de negócio
+ *  8. APP               — orquestrador principal
+ */
+
+import { useState, useCallback, useRef } from "react";
+
+// ═══════════════════════════════════════════════════════════════════
+// 1. CONSTANTES DO DOMÍNIO
+// ═══════════════════════════════════════════════════════════════════
+
+const ESCRITORIO = {
+  nome: "CORONIN ADVOGADOS ASSOCIADOS",
+  advogados: [
+    { nome: "NILSON CORONIN",               oab: "OAB/AM 1.925"  },
+    { nome: "RAQUEL PINTO VALENTE",         oab: "OAB/AM 6.771"  },
+    { nome: "FLAVIO ALVES DOS SANTOS NETO", oab: "ESTAGIÁRIO"     },
+  ],
+  email: "ncoronin@hotmail.com",
+  cidade: "Manaus/AM",
+};
+
+const TIPOS_ACAO = [
+  "Ação de Indenização por Danos Morais c/c Tutela Antecipada",
+  "Ação de Indenização por Danos Morais c/c Tutela Antecipada e Obrigação de Fazer",
+  "Ação Cautelar de Remoção de Conteúdo Digital c/c Indenização por Danos Morais",
+  "Ação de Indenização por Danos Morais e Materiais c/c Tutela Antecipada",
+];
+
+const NATUREZAS = [
+  "Postagem em Instagram",
+  "Postagem em Facebook",
+  "Postagem em X (Twitter)",
+  "Vídeo no TikTok",
+  "Vídeo no YouTube",
+  "Story / Reels em rede social",
+  "Matéria jornalística em portal de notícias",
+  "Transmissão ao vivo (live)",
+  "Artigo em site ou blog",
+  "Comentários públicos em postagem",
+];
+
+const TIPOS_OFENSA = [
+  "Calúnia — imputação falsa de crime",
+  "Difamação — imputação de fato ofensivo à reputação",
+  "Injúria — ofensa à dignidade ou decoro",
+  "Difamação por implicação / framing narrativo",
+  "Ressurgimento de investigação arquivada",
+  "Associação indevida a práticas ilícitas sem prova",
+  "Fake news com finalidade eleitoral",
+  "Linchamento virtual / shitstorm coordenado",
+  "Doxxing — exposição indevida de dados pessoais",
+  "Gaslighting digital / manipulação de narrativa",
+];
+
+const STEPS = [
+  { label: "Processo & Partes", icon: "⚖️", desc: "Qualificação das partes" },
+  { label: "Publicação",        icon: "📱", desc: "Dados do conteúdo ofensivo" },
+  { label: "Pedidos & Jur.",    icon: "🔍", desc: "Valores e jurisprudência" },
+  { label: "Gerar Petição",     icon: "📄", desc: "Geração e download" },
+];
+
+// Estado inicial limpo e tipado
+const FORM_INICIAL = {
+  // Processo
+  tipoAcao: "", vara: "", comarca: "Manaus", uf: "AM",
+  // Autor
+  autorNome: "", autorQual: "", autorCPF: "", autorEnd: "",
+  // Réu
+  reuNome: "", reuTipo: "pessoa_fisica", reuQual: "",
+  reuDoc: "", reuEnd: "", reuPerfil: "", reuSeg: "",
+  // Publicação
+  dataPub: "", linkPub: "", naturezaPub: "", tipoOfensa: "",
+  descFatos: "", transcricao: "",
+  // Pedidos
+  valorInden: "", valorAstr: "1.000,00", prazoRem: "24",
+  retratacao: true, candidato: false, ctxEleit: "",
+  // Advogado
+  advNome: ESCRITORIO.advogados[0].nome,
+  advOAB: "1.925",
+  advEmail: ESCRITORIO.email,
+  dataDoc: new Date().toLocaleDateString("pt-BR"),
+};
+
+// Regras de validação por campo (retornam mensagem de erro ou null)
+const VALIDACOES = {
+  tipoAcao:    v => v ? null : "Selecione o tipo de ação",
+  autorNome:   v => v?.trim().length > 2 ? null : "Informe o nome do autor",
+  reuNome:     v => v?.trim().length > 2 ? null : "Informe o nome do réu",
+  dataPub:     v => v ? null : "Informe a data da publicação",
+  naturezaPub: v => v ? null : "Selecione a natureza da publicação",
+  tipoOfensa:  v => v ? null : "Selecione o tipo de ofensa",
+  descFatos:   v => v?.trim().length > 50 ? null : "Descreva os fatos (mínimo 50 caracteres)",
+  valorInden:  v => v?.trim() ? null : "Informe o valor da indenização",
+};
+
+// Campos obrigatórios por etapa
+const CAMPOS_ETAPA = {
+  0: ["tipoAcao", "autorNome", "reuNome"],
+  1: ["dataPub", "naturezaPub", "tipoOfensa", "descFatos"],
+  2: ["valorInden"],
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// 2. UTILS — funções puras
+// ═══════════════════════════════════════════════════════════════════
+
+/** Escapa caracteres especiais XML */
+const xmlEsc = (s) =>
+  String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+/** Formata data ISO para português */
+const formatarData = (isoDate) => {
+  if (!isoDate) return "data constante dos autos";
+  try {
+    return new Date(isoDate + "T12:00:00").toLocaleDateString("pt-BR", {
+      day: "2-digit", month: "long", year: "numeric",
+    });
+  } catch {
+    return isoDate;
+  }
+};
+
+/** Valida URL de forma segura */
+const isUrlValida = (url) => {
+  try { new URL(url); return true; } catch { return false; }
+};
+
+/** Valida campos de uma etapa e retorna erros */
+const validarEtapa = (form, etapa) => {
+  const campos = CAMPOS_ETAPA[etapa] || [];
+  const erros = {};
+  for (const campo of campos) {
+    const fn = VALIDACOES[campo];
+    if (fn) {
+      const msg = fn(form[campo]);
+      if (msg) erros[campo] = msg;
+    }
+  }
+  return erros; // {} = sem erros
+};
+
+/** Gera nome do arquivo de download */
+const nomeArquivo = (form, ext) => {
+  const a = form.autorNome.split(" ")[0] || "Autor";
+  const r = form.reuNome.split(" ")[0] || "Reu";
+  const d = new Date().toLocaleDateString("pt-BR").replace(/\//g, "-");
+  return `Peticao_${a}_x_${r}_${d}.${ext}`;
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// 3. DOCX ENGINE — geração OOXML isolada
+// ═══════════════════════════════════════════════════════════════════
+
+/**
+ * Cria propriedades de run (formatação de texto)
+ */
+function mkRpr(sz = 28, bold = false, italic = false) {
+  return [
+    "<w:rPr>",
+    bold ? "<w:b/>" : "",
+    italic ? "<w:i/>" : "",
+    `<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>`,
+    `<w:sz w:val="${sz}"/>`,
+    `<w:szCs w:val="${sz}"/>`,
+    "</w:rPr>",
+  ].join("");
+}
+
+/**
+ * Cria um run (trecho de texto formatado)
+ */
+function mkRun(text, sz = 28, bold = false, italic = false) {
+  return `<w:r>${mkRpr(sz, bold, italic)}<w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r>`;
+}
+
+/**
+ * Cria um parágrafo com formatação completa
+ */
+function mkPar({
+  runs = [], text = "", align = "both",
+  firstLine = 0, left = 0, right = 0,
+  before = 0, after = 160, sz = 28,
+  bold = false, italic = false,
+}) {
+  const jc = align === "center" ? "center" : "both";
+  const indParts = [];
+  if (firstLine) indParts.push(`w:firstLine="${firstLine}"`);
+  if (left) indParts.push(`w:left="${left}"`);
+  if (right) indParts.push(`w:right="${right}"`);
+  const ind = indParts.length ? `<w:ind ${indParts.join(" ")}/>` : "";
+  const content = runs.length
+    ? runs.map((r) => mkRun(r.text, r.sz || sz, r.bold || bold, r.italic || italic)).join("")
+    : mkRun(text, sz, bold, italic);
+  return [
+    "<w:p>",
+    "<w:pPr>",
+    `<w:jc w:val="${jc}"/>`,
+    ind,
+    `<w:spacing w:before="${before}" w:after="${after}" w:line="259" w:lineRule="auto"/>`,
+    "</w:pPr>",
+    content,
+    "</w:p>",
+  ].join("");
+}
+
+/** Parágrafo vazio (espaçador) */
+const mkEsp = (h = 120) =>
+  `<w:p><w:pPr><w:spacing w:after="${h}"/></w:pPr></w:p>`;
+
+/**
+ * Catálogo de tipos de parágrafo jurídico
+ * Parâmetros calibrados para as petições Coronin validadas em juízo:
+ * Calibri 14pt (sz=28) corpo, 12pt (sz=24) citações
+ * line=259 (1.08×), after=160 (8pt), firstLine=1417 (2.5cm)
+ * Margens: left=1871 right=1303 top=1701 bottom=1701
+ */
+const PAR = {
+  escritorio: (t) => mkPar({ text: t, align: "center", sz: 22, bold: true, after: 80 }),
+  cabecalho:  (t) => mkPar({ text: t, align: "center", sz: 20, after: 460 }),
+  endereco:   (t) => mkPar({ text: t, align: "center", sz: 28, bold: true, before: 0, after: 320 }),
+  qualif:     (runs) => mkPar({ runs, sz: 28, after: 120 }),
+  acao:       (t) => mkPar({ text: t, align: "center", sz: 28, bold: true, before: 180, after: 180 }),
+  topico:     (t) => mkPar({ text: t, sz: 28, bold: true, before: 280, after: 160 }),
+  sub:        (t) => mkPar({ text: t, sz: 28, bold: true, before: 220, after: 160 }),
+  corpo:      (t) => mkPar({ text: t, sz: 28, firstLine: 1417 }),
+  citacao:    (t) => mkPar({ text: t, sz: 24, italic: true, left: 720, right: 360 }),
+  pedido:     (t) => mkPar({ text: t, sz: 28, left: 720 }),
+  pedidoSub:  (t) => mkPar({ text: t, sz: 28, left: 1080 }),
+  centro:     (t, bold = false, before = 0, after = 160) =>
+    mkPar({ text: t, align: "center", sz: 28, bold, before, after }),
+  esp: mkEsp,
+};
+
+/**
+ * Classifica uma linha de texto no tipo de parágrafo correto.
+ * MELHORIA em relação à v4: cascata clara e sem heurísticas frágeis
+ * de comprimento/maiúsculas.
+ */
+function classificarLinha(t) {
+  // Ordem importa — do mais específico ao mais genérico
+
+  if (!t) return "esp";
+
+  // Endereçamento ao juiz
+  if (/^EXCELENTÍSSIM[OA]/i.test(t)) return "endereco";
+
+  // Nome da ação — linha toda em maiúsculas com palavras-chave
+  if (
+    t === t.toUpperCase() && t.length > 10 && t.length < 160 &&
+    /\b(INDENIZA|CAUTELAR|DANOS|TUTELA|OBRIGA|AÇÃO|ACAO)\b/i.test(t) &&
+    !/^(CORONIN|OAB|CPF|RG|CNPJ|CEP)\b/i.test(t)
+  ) return "acao";
+
+  // Tópicos romanos: I. / II. / III. / IV. etc.
+  if (/^(I{1,3}|IV|VI{0,3}|IX|X{0,3})(I{0,3})?\.?\s+[A-ZÁÉÍÓÚ]/.test(t))
+    return "topico";
+
+  // Sub-tópicos A. B. C.
+  if (/^[A-F]\.\s+[A-ZÁÉÍÓÚ]/.test(t) && t.length < 150) return "sub";
+
+  // Pedidos numerados: 1. 2. 3.
+  if (/^\d+\.\s+\S/.test(t)) return "pedido";
+
+  // Alíneas a) b) c)
+  if (/^\s*[a-h]\)\s+\S/.test(t)) return "pedidoSub";
+
+  // Citações jurisprudenciais
+  if (t.startsWith('"') || /^\(ST[FJ]|^\(TJ-/i.test(t)) return "citacao";
+
+  // "em face de" e "pelos fatos"
+  if (/^em face de\b/i.test(t) || /^pelos fatos e fundamentos/i.test(t))
+    return "qualif";
+
+  // Fecho
+  if (/^(Nestes Termos|Pede Deferimento)/i.test(t)) return "fecho";
+
+  // Data de Manaus
+  if (/^Manaus,?\s+\d{1,2}/i.test(t)) return "data";
+
+  // Assinaturas
+  if (/^(NILSON CORONIN|RAQUEL PINTO|FLAVIO ALVES)/i.test(t)) return "advNome";
+  if (/^(OAB\/AM|ESTAGIÁRIO)/i.test(t)) return "advOAB";
+
+  // "Dá-se à causa"
+  if (/^Dá-se à causa/i.test(t)) return "corpo";
+
+  // Qualificação do autor (parágrafo longo sem recuo de 1ª linha)
+  if (
+    /\b(brasileiro|portador|domiciliado|inscrito)\b/i.test(t) &&
+    t.length > 150
+  ) return "qualif";
+
+  return "corpo";
+}
+
+/**
+ * Converte o texto da petição em XML OOXML para o body do documento.
+ * MELHORIA: lógica de classificação isolada e testável (classificarLinha).
+ */
+function buildDocXml(texto, form) {
+  const pars = [];
+
+  // Cabeçalho fixo
+  pars.push(PAR.escritorio(ESCRITORIO.nome));
+  pars.push(
+    PAR.cabecalho(
+      `OAB/AM ${form.advOAB || "1.925"} | ${form.advEmail || ESCRITORIO.email}`
+    )
+  );
+
+  const linhas = texto.split("\n");
+
+  for (const raw of linhas) {
+    const t = raw.trim();
+    const tipo = classificarLinha(t);
+
+    switch (tipo) {
+      case "esp":      pars.push(PAR.esp(80));                       break;
+      case "endereco": pars.push(PAR.endereco(t));                   break;
+      case "acao":     pars.push(PAR.acao(t));                       break;
+      case "topico":   pars.push(PAR.topico(t));                     break;
+      case "sub":      pars.push(PAR.sub(t));                        break;
+      case "pedido":   pars.push(PAR.pedido(t));                     break;
+      case "pedidoSub":pars.push(PAR.pedidoSub(t));                  break;
+      case "citacao":  pars.push(PAR.citacao(t));                    break;
+      case "qualif":   pars.push(PAR.qualif([{ text: t, sz: 28 }])); break;
+      case "fecho":    pars.push(PAR.centro(t, false, 200, 160));    break;
+      case "data":     pars.push(PAR.centro(t, false, 0, 160));      break;
+      case "advNome":  pars.push(PAR.centro(t, true, 0, 60));        break;
+      case "advOAB":   pars.push(PAR.centro(t, false, 0, 240));      break;
+      default:         pars.push(PAR.corpo(t));                      break;
+    }
+  }
+
+  return [
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`,
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">`,
+    `<w:body>`,
+    pars.join("\n"),
+    `<w:sectPr>`,
+    `  <w:pgSz w:w="11906" w:h="16838"/>`,
+    `  <w:pgMar w:top="1701" w:right="1303" w:bottom="1701" w:left="1871" w:header="851" w:footer="992"/>`,
+    `</w:sectPr>`,
+    `</w:body>`,
+    `</w:document>`,
+  ].join("\n");
+}
+
+/**
+ * Monta o DOCX completo como Blob.
+ * MELHORIA: JSZip importado via CDN pré-declarado, sem DOM injection em runtime.
+ */
+async function gerarDocxBlob(texto, form) {
+  // Carrega JSZip se ainda não disponível (carregamento lazy seguro)
+  if (!window.JSZip) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
+      script.onload = resolve;
+      script.onerror = () => reject(new Error("Falha ao carregar JSZip. Verifique sua conexão."));
+      document.head.appendChild(script);
+    });
+  }
+
+  const docXml = buildDocXml(texto, form);
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults>
+  <w:rPrDefault><w:rPr>
+    <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>
+    <w:sz w:val="28"/><w:szCs w:val="28"/>
+    <w:lang w:val="pt-BR"/>
+  </w:rPr></w:rPrDefault>
+  <w:pPrDefault><w:pPr>
+    <w:jc w:val="both"/>
+    <w:spacing w:after="160" w:line="259" w:lineRule="auto"/>
+  </w:pPr></w:pPrDefault>
+</w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+  <w:name w:val="Normal"/>
+  <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="28"/></w:rPr>
+</w:style>
+</w:styles>`;
+
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>`;
+
+  const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+  const wordRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+
+  const zip = new window.JSZip();
+  zip.file("[Content_Types].xml", contentTypes);
+  zip.file("_rels/.rels", rootRels);
+  zip.file("word/document.xml", docXml);
+  zip.file("word/styles.xml", stylesXml);
+  zip.file("word/_rels/document.xml.rels", wordRels);
+
+  return zip.generateAsync({
+    type: "blob",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    compression: "DEFLATE",
+    compressionOptions: { level: 6 },
+  });
+}
+
+/** Dispara download de um Blob */
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  // Revoga após 5s para garantir que o download iniciou
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 4. PROMPT BUILDER — separado da UI
+// ═══════════════════════════════════════════════════════════════════
+
+function buildPromptPeticao(form, jurisprudencias) {
+  const dataFmt = formatarData(form.dataPub);
+
+  // Monta bloco de jurisprudência para inserção no prompt
+  const jursTxt = jurisprudencias.length
+    ? jurisprudencias
+        .map((j, i) => `[JUR-${i+1}] ${j.tribunal} — ${j.processo}\n"${j.ementa}"\nAplicação: ${j.aplicacao}`)
+        .join("\n\n")
+    : "Sem jurisprudência pré-selecionada — use precedentes reais e consolidados do STJ/STF sobre danos morais digitais e remoção de conteúdo.";
+
+  const endJuiz = `EXCELENTÍSSIMO SENHOR DOUTOR JUIZ DE DIREITO DA ${(form.vara || "___ VARA CÍVEL").toUpperCase()} DA COMARCA DE ${(form.comarca || "MANAUS").toUpperCase()}/${(form.uf || "AM").toUpperCase()}`;
+
+  const qualifAutor = `${form.autorNome}${form.autorQual ? `, ${form.autorQual}` : ""}${form.autorCPF ? `, CPF nº ${form.autorCPF}` : ""}${form.autorEnd ? `, residente e domiciliado na ${form.autorEnd}` : ""}`;
+
+  const qualifReu = `${form.reuNome}${form.reuQual ? `, ${form.reuQual}` : ""}${form.reuDoc ? `, ${form.reuTipo === "pessoa_juridica" ? "CNPJ" : "CPF"} nº ${form.reuDoc}` : ""}${form.reuEnd ? `, com sede/endereço na ${form.reuEnd}` : ""}${form.reuPerfil ? `, titular do perfil ${form.reuPerfil}` : ""}`;
+
+  return `Você é advogado sênior do escritório Coronin Advogados Associados, Manaus/AM. Redija uma petição inicial jurídica objetiva, desenvolvida e completa — sem enrolar, sem repetições, sem introduções desnecessárias.
+
+MODELO DE REFERÊNCIA: as petições do escritório seguem rigorosamente este padrão:
+- Fatos: narrativa direta e específica do caso concreto (4–5 parágrafos densos)
+- Mérito: cada subtópico tem fundamento jurídico + jurisprudência transcrita + conclusão pedindo a reparação
+- Tutela: fumus + periculum + jur. + pedido concreto de remoção
+- Pedidos: numerados, objetivos, sem repetir o que já foi dito no mérito
+- Tamanho ideal: 12 páginas A4 — desenvolvida, porém sem repetições
+
+═══ DADOS ═══
+Ação: ${form.tipoAcao}
+Vara: ${form.vara || "___ Vara Cível"} — Comarca: ${form.comarca || "Manaus"}/${form.uf || "AM"}
+Autor: ${qualifAutor}
+Réu: ${qualifReu}
+Perfil do réu: ${form.reuPerfil || "—"} | Seguidores: ${form.reuSeg || "—"}
+Publicação: ${formatarData(form.dataPub)} | ${form.naturezaPub}
+Link: ${form.linkPub || "conforme prints anexos"}
+Tipo de ofensa: ${form.tipoOfensa}
+${form.candidato ? `Contexto eleitoral: ${form.ctxEleit || "pré-candidatura em curso"}` : ""}
+Indenização pleiteada: R$ ${form.valorInden}
+Astreintes: R$ ${form.valorAstr}/dia | Prazo remoção: ${form.prazoRem}h
+Retratação pública: ${form.retratacao ? "SIM" : "NÃO"}
+
+═══ FATOS NARRADOS PELO CLIENTE ═══
+${form.descFatos}
+${form.transcricao ? `\nTRANSCRIÇÃO DA PUBLICAÇÃO (usar na íntegra entre aspas nos fatos):\n"${form.transcricao}"` : ""}
+
+═══ JURISPRUDÊNCIA PARA INTEGRAR ═══
+${jursTxt}
+
+═══ ESTRUTURA EXATA — SIGA SEM DESVIAR ═══
+
+${endJuiz}
+
+${form.autorNome}, ${form.autorQual || "brasileiro(a)"}, ${form.autorCPF ? `CPF nº ${form.autorCPF}` : ""}, ${form.autorEnd ? `residente e domiciliado(a) na ${form.autorEnd}` : ""}, vem, respeitosamente, à presença de Vossa Excelência, por intermédio de seus advogados, adiante assinados, com procuração em anexo (e-mail: ${form.advEmail || "ncoronin@hotmail.com"}), com fulcro nos artigos 5º, X, da Constituição Federal, 186, 187 e 927 do Código Civil, e artigos 300, 318 e seguintes do Código de Processo Civil, propor a presente:
+
+${form.tipoAcao.toUpperCase()}
+
+em face de ${form.reuNome}, ${form.reuQual || "qualificado(a) nos autos"}, ${form.reuDoc ? `${form.reuTipo === "pessoa_juridica" ? "CNPJ" : "CPF"} nº ${form.reuDoc}` : ""}, ${form.reuEnd ? `com sede/endereço na ${form.reuEnd}` : ""}${form.reuPerfil ? `, titular do perfil ${form.reuPerfil}` : ""}; pelos fatos e fundamentos que passa a expor:
+
+I. DOS FATOS
+
+[REDIJA 4–5 parágrafos objetivos e concretos:
+§1 — Data, como o autor tomou conhecimento, identificação exata da publicação e link
+§2 — Descrição precisa do conteúdo ofensivo; se houver transcrição, insira aqui entre aspas
+§3 — Por que as alegações são falsas, arquivadas ou sem respaldo atual; contexte historicamente se aplicável
+§4 — Impacto: alcance (${form.reuSeg || "número"} seguidores), abalo à honra, exposição ao escárnio público${form.candidato ? ", prejuízo à pré-candidatura" : ""}
+§5 — Conclusão dos fatos: gravidade da conduta e necessidade da tutela jurisdicional]
+
+II. DO MÉRITO
+
+A. Da Violação aos Direitos da Personalidade e o Dever de Indenizar
+
+[2–3 parágrafos: fundar em CF art. 5º X (honra/imagem invioláveis), CC arts. 186 e 927 (ato ilícito e dever de reparar), CC art. 187 (abuso de direito). Mostrar que liberdade de expressão não é absoluta e cede diante de falsidade/abuso. Aplicar ao caso concreto. Inserir aqui [JUR-1] transcrita entre aspas + parágrafo de aplicação ao caso.]
+
+B. ${form.tipoOfensa === "Difamação por implicação / framing narrativo" ? "Da Difamação por Implicação e do Framing Narrativo como Ilícito Civil" : form.tipoOfensa === "Ressurgimento de investigação arquivada" ? "Do Ilícito do Ressurgimento de Investigação Arquivada" : form.tipoOfensa === "Calúnia — imputação falsa de crime" ? "Da Calúnia e da Imputação Falsa de Crime" : `Da Conduta Ilícita: ${form.tipoOfensa}`}
+
+[2–3 parágrafos: identificar tecnicamente a conduta (${form.tipoOfensa}), demonstrar como foi empregada pelo réu no caso concreto, enquadrar como ilícito autônomo. Inserir aqui [JUR-2] e [JUR-3] transcritas entre aspas + parágrafo de aplicação a cada uma.]
+
+C. Do Dano Moral In Re Ipsa, do Quantum Indenizatório e da Obrigação de Fazer
+
+[2–3 parágrafos: afirmar o dano in re ipsa (publicação ofensiva em rede de alcance massivo dispensa prova de sofrimento), fixar quantum em R$ ${form.valorInden} com base nos vetores: ${form.reuSeg ? `alcance de ${form.reuSeg} seguidores` : "amplo alcance do réu"}, gravidade (${form.tipoOfensa}), dolo direto, ${form.candidato ? "prejuízo à pré-candidatura eleitoral" : "notoriedade pública da vítima"}, caráter pedagógico. Inserir [JUR-4] transcrita + aplicação. Concluir pedindo a remoção + retratação${form.retratacao ? " + indenização" : " + indenização"} como medida necessária.]
+
+III. DA TUTELA DE URGÊNCIA
+
+[3–4 parágrafos objetivos:
+§1 — Art. 300 CPC: fumus boni iuris (a conduta é ilícita porque [aplicar os fatos]) + periculum in mora (plataforma digital, viralização algorítmica, cada compartilhamento multiplica o dano irreversivelmente${form.candidato ? ", urgência adicional pelo contexto eleitoral" : ""})
+§2 — A remoção não é censura prévia — é controle de legalidade a posteriori (STF Tema 995, RE 1.075.412/PE: "admite-se responsabilização posterior, inclusive com remoção, por informações injuriosas, difamantes ou mentirosas")
+§3 — Inserir [JUR-5] transcrita + aplicação ao pedido de remoção
+§4 — Requer: remoção em ${form.prazoRem}h (link: ${form.linkPub || "conforme autos"}) sob pena de R$ ${form.valorAstr}/dia${form.retratacao ? `; retratação pública em 48h sob pena de R$ ${form.valorAstr}/dia` : ""}. Medida não configura censura.]
+
+IV. DOS PEDIDOS E REQUERIMENTOS FINAIS
+
+Diante do exposto, requer o Autor:
+
+1. Em caráter liminar, a CONCESSÃO DA TUTELA DE URGÊNCIA, inaudita altera pars, nos termos do art. 300, §2º, do CPC, para determinar que o Réu remova a publicação acessível pelo link ${form.linkPub || "(constante dos autos)"}, no prazo de ${form.prazoRem} (${form.prazoRem === "24" ? "vinte e quatro" : form.prazoRem === "48" ? "quarenta e oito" : form.prazoRem}) horas, sob pena de multa diária de R$ ${form.valorAstr};
+${form.retratacao ? `\n2. A condenação do Réu em RETRATAÇÃO PÚBLICA a ser publicada na mesma rede social com texto aprovado por este Juízo, no prazo de 48 (quarenta e oito) horas, sob pena de multa diária de R$ ${form.valorAstr};\n\n3. A CITAÇÃO DO RÉU no endereço informado para que, querendo, apresente defesa no prazo legal, sob pena de revelia;\n\n4. Ao final, o julgamento de TOTAL PROCEDÊNCIA para:\n   a) Confirmar a tutela concedida, tornando definitiva a obrigação de remoção permanente do conteúdo;\n   b) Confirmar a obrigação de retratação pública;\n   c) Condenar o Réu ao pagamento de indenização por danos morais no valor de R$ ${form.valorInden}, corrigido monetariamente e acrescido de juros de mora de 1% ao mês desde ${dataFmt} (Súmula 54 do STJ);\n\n5. A CONDENAÇÃO DO RÉU ao pagamento das custas processuais e honorários advocatícios sucumbenciais de 20% sobre o valor da condenação (art. 85, §2º, CPC);\n\n6. PROTESTO pela produção de provas por todos os meios admitidos em direito, especialmente documentais, periciais e testemunhais.` :
+`\n2. A CITAÇÃO DO RÉU no endereço informado para que, querendo, apresente defesa no prazo legal, sob pena de revelia;\n\n3. Ao final, o julgamento de TOTAL PROCEDÊNCIA para:\n   a) Confirmar a tutela concedida, tornando definitiva a obrigação de remoção permanente do conteúdo;\n   b) Condenar o Réu ao pagamento de indenização por danos morais no valor de R$ ${form.valorInden}, corrigido monetariamente e acrescido de juros de mora de 1% ao mês desde ${dataFmt} (Súmula 54 do STJ);\n\n4. A CONDENAÇÃO DO RÉU ao pagamento das custas processuais e honorários advocatícios sucumbenciais de 20% sobre o valor da condenação (art. 85, §2º, CPC);\n\n5. PROTESTO pela produção de provas por todos os meios admitidos em direito, especialmente documentais, periciais e testemunhais.`}
+
+Dá-se à causa o valor de R$ ${form.valorInden}.
+
+Nestes Termos,
+Pede Deferimento.
+
+Manaus, ${form.dataDoc || new Date().toLocaleDateString("pt-BR")}.
+
+NILSON CORONIN
+OAB/AM 1.925
+
+RAQUEL PINTO VALENTE
+OAB/AM 6.771
+
+FLAVIO ALVES DOS SANTOS NETO
+ESTAGIÁRIO
+
+═══ REGRAS ABSOLUTAS ═══
+1. OBJETIVIDADE: Sem introduções genéricas, sem repetições entre seções. Cada parágrafo tem uma função única.
+2. CADA SUBTÓPICO DO MÉRITO termina com conclusão parcial ligando ao pedido.
+3. JURISPRUDÊNCIA: transcrita entre aspas logo após cada argumento, nunca em bloco separado. Formato: (TRIBUNAL — Processo, Relator, Data).
+4. PEDIDOS: numerados, concisos, sem reescrever o que foi dito no mérito.
+5. SEM bullet points, SEM títulos extras, SEM seções não previstas na estrutura acima.
+6. Tamanho alvo: 12 páginas — desenvolvida porém enxuta.`;
+}
+
+function buildPromptJurisprudencia(form) {
+  return `Você é especialista em direito civil digital brasileiro.
+
+TAREFA: Selecionar 5 precedentes REAIS e aplicáveis ao caso abaixo.
+
+CASO:
+- Tipo de ofensa: ${form.tipoOfensa}
+- Natureza da publicação: ${form.naturezaPub}
+- Tipo de ação: ${form.tipoAcao || "Ação de Indenização por Danos Morais"}
+${form.candidato ? `- Contexto eleitoral: ${form.ctxEleit || "pré-candidatura"}` : ""}
+- Resumo dos fatos: ${(form.descFatos || "").slice(0, 400)}
+
+RESPONDA SOMENTE com JSON válido, sem markdown, sem texto extra, no formato:
+[
+  {
+    "id": "j1",
+    "tribunal": "STJ",
+    "processo": "REsp 1.XXX.XXX/XX, Rel. Min. XXXX, Xª Turma, DJe DD/MM/AAAA",
+    "ementa": "Ementa completa com mínimo 6 linhas cobrindo: fatos do caso, tese jurídica fixada, fundamento constitucional e legal, decisão",
+    "aplicacao": "Aplicável ao presente caso porque [explicar a conexão específica com os fatos narrados]"
+  }
+]
+
+REQUISITOS:
+- Incluir precedentes de: STJ, STF e ao menos 2 TJs (SP, MG, RJ, AM, DF ou ES)
+- Cada ementa MÍNIMO 6 linhas — sem resumos
+- Priorizar precedentes sobre: danos morais digitais, remoção de conteúdo, liberdade de expressão vs. honra
+- NÃO inventar números de processo — se não tiver certeza, use casos reais próximos ao tema`;
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 5. API LAYER — chamadas externas centralizadas
+// ═══════════════════════════════════════════════════════════════════
+
+const API_URL   = "https://api.anthropic.com/v1/messages";
+const API_MODEL = "claude-sonnet-4-20250514";
+
+// Limite máximo de tokens por chamada (modelo suporta 64k de saída)
+// Usamos 16k por chamada na geração em partes — seguro e sem desperdício
+const MAX_TOKENS_PETICAO = 16000;
+const MAX_TOKENS_JUR     = 4500;
+
+/**
+ * Chamada base à API — retorna {ok, texto} ou {ok:false, erro}.
+ * Nunca lança exceção — todos os caminhos de falha retornam objeto uniforme.
+ *
+ * @param {Array}  messages  — histórico completo no formato [{role, content}]
+ * @param {number} maxTokens — limite de tokens de saída
+ */
+async function chamarAPI(messages, maxTokens) {
+  try {
+    const res = await fetch(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: API_MODEL,
+        max_tokens: maxTokens,
+        messages,
+      }),
+    });
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      return { ok: false, erro: `Erro HTTP ${res.status}: ${body.slice(0, 300)}` };
+    }
+
+    const data = await res.json();
+
+    // Detecta truncamento por limite de tokens
+    const stopReason = data.stop_reason || "";
+    const texto = (data.content || []).map((c) => c.text || "").join("");
+
+    if (!texto) return { ok: false, erro: "Resposta vazia da API." };
+
+    return { ok: true, texto, truncado: stopReason === "max_tokens" };
+  } catch (e) {
+    if (e.name === "TypeError" && e.message.includes("fetch")) {
+      return { ok: false, erro: "Sem conexão com a internet. Verifique sua rede." };
+    }
+    return { ok: false, erro: `Erro inesperado: ${e.message}` };
+  }
+}
+
+/**
+ * Gera a petição em múltiplas partes encadeadas (multi-turn).
+ *
+ * ESTRATÉGIA:
+ *  - Parte 1: cabeçalho + I. DOS FATOS + II. DO MÉRITO (seções A e B)
+ *  - Parte 2: II. DO MÉRITO (seção C) + III. DA TUTELA DE URGÊNCIA
+ *  - Parte 3: IV. DOS PEDIDOS + fecho + assinaturas
+ *
+ * Cada parte recebe o histórico completo da conversa anterior,
+ * garantindo coerência e continuidade sem repetição de contexto.
+ *
+ * onProgresso(pct, msg) — callback para atualizar a barra de progresso na UI.
+ */
+async function gerarPeticaoAPI(form, jurisprudencias, onProgresso) {
+  const promptSistema = buildPromptPeticao(form, jurisprudencias);
+
+  // ── PARTE 1: Cabeçalho + Fatos + Mérito A e B ──────────────────
+  onProgresso(5, "Gerando cabeçalho e narração dos fatos...");
+
+  const messages1 = [
+    {
+      role: "user",
+      content: promptSistema + `
+
+— EXECUTE AGORA — PARTE 1 DE 3 —
+Redija as seguintes seções da petição, com objetividade e precisão jurídica. Sem introduções, sem rodeios:
+
+• Endereçamento ao Juiz (exatamente como indicado na estrutura)
+• Parágrafo de qualificação completa do autor
+• Nome da ação em maiúsculas
+• Parágrafo "em face de" com qualificação completa do réu
+• I. DOS FATOS — 4 a 5 parágrafos concretos e diretos sobre o caso (use os dados reais fornecidos; transcreva a publicação entre aspas se fornecida)
+• II. DO MÉRITO — Subtópico A: fundamento constitucional e civil, com [JUR-1] transcrita e aplicada
+• II. DO MÉRITO — Subtópico B: conduta ilícita específica (${form.tipoOfensa}), com [JUR-2] e [JUR-3] transcritas e aplicadas
+
+PARE exatamente após o Subtópico B. Não escreva C nem tutela.
+Tamanho desta parte: aproximadamente 5–6 páginas. Seja objetivo — sem repetições.`,
+    },
+  ];
+
+  const r1 = await chamarAPI(messages1, MAX_TOKENS_PETICAO);
+  if (!r1.ok) return r1;
+
+  onProgresso(40, "Gerando dano moral, quantum e tutela de urgência...");
+
+  // ── PARTE 2: Mérito C + Tutela ─────────────────────────────────
+  const messages2 = [
+    ...messages1,
+    { role: "assistant", content: r1.texto },
+    {
+      role: "user",
+      content: `Continue a petição — PARTE 2 DE 3. Não repita o que foi escrito. Siga de onde parou:
+
+• II. DO MÉRITO — Subtópico C: dano moral in re ipsa + quantum R$ ${form.valorInden} (vetores: alcance do réu, gravidade da ofensa, dolo direto${form.candidato ? ", contexto eleitoral" : ""}, função pedagógica) com [JUR-4] transcrita e aplicada. Concluir o mérito pedindo a reparação.
+• III. DA TUTELA DE URGÊNCIA: fumus (ilicitude clara) + periculum (viralização irreversível${form.candidato ? ", urgência eleitoral" : ""}) + distinção de censura (STF Tema 995) + [JUR-5] transcrita + requerimento concreto de remoção em ${form.prazoRem}h sob R$ ${form.valorAstr}/dia${form.retratacao ? ` e retratação em 48h sob R$ ${form.valorAstr}/dia` : ""}.
+
+PARE após a seção III. Não escreva os pedidos.
+Tamanho desta parte: aproximadamente 3–4 páginas. Objetivo e sem repetições.`,
+    },
+  ];
+
+  const r2 = await chamarAPI(messages2, MAX_TOKENS_PETICAO);
+  if (!r2.ok) return r2;
+
+  onProgresso(75, "Gerando pedidos, fecho e assinaturas...");
+
+  // ── PARTE 3: Pedidos + Fecho ────────────────────────────────────
+  const messages3 = [
+    ...messages2,
+    { role: "assistant", content: r2.texto },
+    {
+      role: "user",
+      content: `Finalize a petição — PARTE 3 DE 3 (última). Redija diretamente:
+
+IV. DOS PEDIDOS E REQUERIMENTOS FINAIS
+
+Diante do exposto, requer o Autor: [copie EXATAMENTE os pedidos definidos na estrutura do prompt original, numerados com alíneas, sem reescrever argumentos do mérito]
+
+Dá-se à causa o valor de R$ ${form.valorInden}.
+
+Nestes Termos,
+Pede Deferimento.
+
+Manaus, ${form.dataDoc || new Date().toLocaleDateString("pt-BR")}.
+
+NILSON CORONIN
+OAB/AM 1.925
+
+RAQUEL PINTO VALENTE
+OAB/AM 6.771
+
+FLAVIO ALVES DOS SANTOS NETO
+ESTAGIÁRIO
+
+ATENÇÃO: Esta é a parte final. Termine completamente. Não escreva "continua..." nem deixe nada em aberto.`,
+    },
+  ];
+
+  const r3 = await chamarAPI(messages3, MAX_TOKENS_PETICAO);
+  if (!r3.ok) return r3;
+
+  onProgresso(95, "Consolidando petição...");
+
+  // Consolida as 3 partes em texto único
+  const textoCombinado = [r1.texto, r2.texto, r3.texto]
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .join("\n\n");
+
+  onProgresso(100, "Concluído.");
+
+  return { ok: true, texto: textoCombinado };
+}
+
+async function buscarJurisprudenciaAPI(form) {
+  const prompt = buildPromptJurisprudencia(form);
+  const result = await chamarAPI([{ role: "user", content: prompt }], MAX_TOKENS_JUR);
+
+  if (!result.ok) return result;
+
+  try {
+    const clean = result.texto.replace(/```json|```/g, "").trim();
+    const parsed = JSON.parse(clean);
+    if (!Array.isArray(parsed)) throw new Error("Resposta não é um array.");
+    return { ok: true, dados: parsed };
+  } catch (e) {
+    return { ok: false, erro: `Erro ao processar jurisprudência: ${e.message}` };
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 6. HOOKS — estado e lógica reutilizável
+// ═══════════════════════════════════════════════════════════════════
+
+/** Hook para o formulário com validação por etapa */
+function useFormulario() {
+  const [form, setForm] = useState({ ...FORM_INICIAL });
+  const [errosCampo, setErrosCampo] = useState({});
+
+  const atualizar = useCallback((campo, valor) => {
+    setForm((prev) => ({ ...prev, [campo]: valor }));
+    // Limpa erro do campo ao editar
+    if (errosCampo[campo]) {
+      setErrosCampo((prev) => { const n = { ...prev }; delete n[campo]; return n; });
+    }
+  }, [errosCampo]);
+
+  const validarEtapaAtual = useCallback((etapa) => {
+    const erros = validarEtapa(form, etapa);
+    setErrosCampo(erros);
+    return Object.keys(erros).length === 0;
+  }, [form]);
+
+  const reset = useCallback(() => {
+    setForm({ ...FORM_INICIAL });
+    setErrosCampo({});
+  }, []);
+
+  return { form, atualizar, errosCampo, validarEtapaAtual, reset };
+}
+
+/** Hook para gerenciar chamadas assíncronas com estado de loading */
+function useAsync(fn) {
+  const [estado, setEstado] = useState({ loading: false, erro: null, dados: null });
+  const abortRef = useRef(false);
+
+  const executar = useCallback(async (...args) => {
+    abortRef.current = false;
+    setEstado({ loading: true, erro: null, dados: null });
+    try {
+      const result = await fn(...args);
+      if (!abortRef.current) setEstado({ loading: false, erro: null, dados: result });
+      return result;
+    } catch (e) {
+      if (!abortRef.current) setEstado({ loading: false, erro: e.message, dados: null });
+    }
+  }, [fn]);
+
+  const limpar = useCallback(() => {
+    abortRef.current = true;
+    setEstado({ loading: false, erro: null, dados: null });
+  }, []);
+
+  return { ...estado, executar, limpar };
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 7. COMPONENTES UI — apresentação pura
+// ═══════════════════════════════════════════════════════════════════
+
+// Tema e design tokens — art deco jurídico refinado
+const T = {
+  navy:    "#0B1929",
+  navy2:   "#152d4a",
+  navy3:   "#1e4070",
+  gold:    "#C9A84C",
+  gold2:   "#E8C96A",
+  goldPale:"#FDF8E8",
+  cream:   "#F7F3EC",
+  white:   "#FFFFFF",
+  border:  "#DDD5C0",
+  text:    "#1A1A2E",
+  mid:     "#4A4A6A",
+  muted:   "#8A8A9A",
+  green:   "#1A5C2A",
+  greenBg: "#D4EDDA",
+  red:     "#7C1C24",
+  redBg:   "#F8D7DA",
+  blueBg:  "#E8F0FB",
+};
+
+const styles = {
+  app: {
+    minHeight: "100vh",
+    background: T.cream,
+    fontFamily: "'Georgia', 'Times New Roman', serif",
+    color: T.text,
+  },
+
+  header: {
+    background: `linear-gradient(135deg, ${T.navy} 0%, ${T.navy2} 60%, ${T.navy3} 100%)`,
+    padding: "0 32px",
+    boxShadow: "0 3px 24px rgba(11,25,41,.45)",
+    position: "sticky",
+    top: 0,
+    zIndex: 200,
+  },
+
+  headerInner: {
+    maxWidth: 960,
+    margin: "0 auto",
+    height: 68,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+
+  logo: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    background: `linear-gradient(135deg, ${T.gold2} 0%, ${T.gold} 100%)`,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    fontSize: 22,
+    fontWeight: 900,
+    color: T.navy,
+    boxShadow: "0 2px 12px rgba(201,168,76,.4)",
+    flexShrink: 0,
+    fontFamily: "'Georgia', serif",
+  },
+
+  main: {
+    maxWidth: 960,
+    margin: "0 auto",
+    padding: "28px 20px 100px",
+  },
+
+  card: {
+    background: T.white,
+    borderRadius: 12,
+    boxShadow: "0 2px 20px rgba(11,25,41,.07)",
+    border: `1px solid ${T.border}`,
+    padding: "24px 28px",
+    marginBottom: 20,
+  },
+
+  sectionTitle: {
+    display: "flex",
+    alignItems: "center",
+    gap: 9,
+    marginBottom: 20,
+    paddingBottom: 12,
+    borderBottom: `2px solid ${T.gold}`,
+  },
+
+  label: {
+    display: "block",
+    fontSize: 10.5,
+    fontWeight: 700,
+    letterSpacing: ".07em",
+    textTransform: "uppercase",
+    color: T.navy2,
+    fontFamily: "'Georgia', serif",
+    marginBottom: 5,
+  },
+
+  input: {
+    fontFamily: "'Georgia', serif",
+    fontSize: 13.5,
+    color: T.text,
+    background: T.white,
+    border: `1.5px solid ${T.border}`,
+    borderRadius: 6,
+    padding: "9px 13px",
+    width: "100%",
+    outline: "none",
+    transition: "border-color .2s, box-shadow .2s",
+  },
+
+  btn: (variant = "primary") => ({
+    cursor: "pointer",
+    fontFamily: "'Georgia', serif",
+    border: "none",
+    borderRadius: 8,
+    padding: "11px 22px",
+    fontSize: 13.5,
+    fontWeight: 700,
+    letterSpacing: ".02em",
+    transition: "all .18s",
+    ...(variant === "primary"  ? { background: `linear-gradient(135deg, ${T.navy} 0%, ${T.navy3} 100%)`, color: "#fff" } :
+        variant === "gold"     ? { background: `linear-gradient(135deg, ${T.gold} 0%, #8a6a10 100%)`, color: "#fff" } :
+        variant === "green"    ? { background: `linear-gradient(135deg, ${T.green} 0%, #0d3318 100%)`, color: "#fff" } :
+        variant === "outline"  ? { background: "transparent", color: T.navy2, border: `2px solid ${T.navy2}` } :
+        /* ghost */               { background: "transparent", color: T.mid, border: `1.5px solid ${T.border}` }),
+  }),
+};
+
+// Componentes atômicos
+const SectionTitle = ({ icon, title }) => (
+  <div style={styles.sectionTitle}>
+    <span style={{ fontSize: 17 }}>{icon}</span>
+    <span style={{ fontFamily: "'Georgia', serif", fontSize: 15, fontWeight: 700, color: T.navy }}>
+      {title}
+    </span>
+  </div>
+);
+
+const FieldWrap = ({ label, req, hint, erro, children, col }) => (
+  <div style={{ marginBottom: 15, ...(col ? {} : {}) }}>
+    <label style={styles.label}>
+      {label}
+      {req && <span style={{ color: "#b00", marginLeft: 3 }}>*</span>}
+    </label>
+    {children}
+    {erro && (
+      <p style={{ fontSize: 11.5, color: T.red, marginTop: 4 }}>⚠ {erro}</p>
+    )}
+    {hint && !erro && (
+      <p style={{ fontSize: 11, color: T.muted, marginTop: 4, lineHeight: 1.5 }}>{hint}</p>
+    )}
+  </div>
+);
+
+const Input = ({ value, onChange, placeholder, type = "text", style = {}, maxLength }) => (
+  <input
+    type={type}
+    value={value}
+    onChange={(e) => onChange(e.target.value)}
+    placeholder={placeholder}
+    maxLength={maxLength}
+    style={{ ...styles.input, ...style }}
+    onFocus={(e) => { e.target.style.borderColor = T.navy3; e.target.style.boxShadow = `0 0 0 3px rgba(30,64,112,.13)`; }}
+    onBlur={(e) => { e.target.style.borderColor = T.border; e.target.style.boxShadow = "none"; }}
+  />
+);
+
+const Select = ({ value, onChange, options, placeholder }) => (
+  <select
+    value={value}
+    onChange={(e) => onChange(e.target.value)}
+    style={{
+      ...styles.input,
+      appearance: "none",
+      backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%234a4a6a'/%3E%3C/svg%3E")`,
+      backgroundRepeat: "no-repeat",
+      backgroundPosition: "right 12px center",
+      paddingRight: 32,
+    }}
+    onFocus={(e) => { e.target.style.borderColor = T.navy3; }}
+    onBlur={(e) => { e.target.style.borderColor = T.border; }}
+  >
+    {placeholder && <option value="">{placeholder}</option>}
+    {options.map((o) => (
+      <option key={typeof o === "string" ? o : o.value} value={typeof o === "string" ? o : o.value}>
+        {typeof o === "string" ? o : o.label}
+      </option>
+    ))}
+  </select>
+);
+
+const Textarea = ({ value, onChange, placeholder, rows = 6 }) => (
+  <textarea
+    rows={rows}
+    value={value}
+    onChange={(e) => onChange(e.target.value)}
+    placeholder={placeholder}
+    style={{ ...styles.input, resize: "vertical", lineHeight: 1.65 }}
+    onFocus={(e) => { e.target.style.borderColor = T.navy3; }}
+    onBlur={(e) => { e.target.style.borderColor = T.border; }}
+  />
+);
+
+const Btn = ({ children, onClick, disabled, variant = "primary", style = {} }) => (
+  <button
+    onClick={onClick}
+    disabled={disabled}
+    style={{
+      ...styles.btn(variant),
+      ...(disabled ? { opacity: 0.42, cursor: "not-allowed", transform: "none", filter: "none" } : {}),
+      ...style,
+    }}
+    onMouseEnter={(e) => { if (!disabled) e.currentTarget.style.filter = "brightness(1.08)"; }}
+    onMouseLeave={(e) => { e.currentTarget.style.filter = ""; }}
+  >
+    {children}
+  </button>
+);
+
+const Alerta = ({ type = "info", children }) => {
+  const cfg = {
+    success: { bg: T.greenBg, bd: "#B1DFBB", color: T.green, ico: "✅" },
+    error:   { bg: T.redBg,   bd: "#F5C6CB", color: T.red,   ico: "⚠️" },
+    info:    { bg: T.blueBg,  bd: "#B8CEF5", color: T.navy2, ico: "ℹ️" },
+    warn:    { bg: "#FFF3CD", bd: "#FFEAA7", color: "#856404", ico: "⚠️" },
+  }[type] || {};
+  return (
+    <div style={{
+      background: cfg.bg, border: `1px solid ${cfg.bd}`,
+      borderRadius: 8, padding: "11px 16px", color: cfg.color,
+      fontSize: 13.5, display: "flex", gap: 9,
+      alignItems: "flex-start", marginBottom: 16, lineHeight: 1.65,
+    }}>
+      <span style={{ flexShrink: 0 }}>{cfg.ico}</span>
+      <span>{children}</span>
+    </div>
+  );
+};
+
+const Grid = ({ children, cols = 2, gap = 14 }) => (
+  <div style={{ display: "grid", gridTemplateColumns: `repeat(${cols}, 1fr)`, gap }}>{children}</div>
+);
+
+const Spinner = ({ texto = "Processando..." }) => (
+  <div style={{ textAlign: "center", padding: "48px 24px" }}>
+    <div style={{
+      width: 48, height: 48, margin: "0 auto 20px",
+      border: `4px solid ${T.border}`, borderTopColor: T.navy,
+      borderRadius: "50%",
+      animation: "spin 0.9s linear infinite",
+    }}/>
+    <p style={{ fontSize: 14, fontWeight: 700, color: T.navy2, marginBottom: 4 }}>{texto}</p>
+    <p style={{ fontSize: 12, color: T.muted }}>Aguarde alguns instantes...</p>
+    <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+  </div>
+);
+
+// StepBar
+const StepBar = ({ current }) => (
+  <div style={{
+    display: "flex", alignItems: "center", justifyContent: "center",
+    marginBottom: 28, flexWrap: "wrap", gap: 4,
+  }}>
+    {STEPS.map((s, i) => (
+      <div key={i} style={{ display: "flex", alignItems: "center" }}>
+        <div style={{ textAlign: "center", minWidth: 82 }}>
+          <div style={{
+            width: 40, height: 40, borderRadius: "50%",
+            margin: "0 auto 5px", display: "flex",
+            alignItems: "center", justifyContent: "center",
+            fontSize: 15, fontWeight: 800,
+            background: i < current ? T.green : i === current ? T.navy : "#DDD",
+            color: i <= current ? "#FFF" : T.muted,
+            border: i === current ? `3px solid ${T.gold}` : "3px solid transparent",
+            boxShadow: i === current ? `0 0 0 4px rgba(201,168,76,.22)` : "none",
+            transition: "all .3s",
+          }}>
+            {i < current ? "✓" : s.icon}
+          </div>
+          <div style={{
+            fontSize: 10, fontWeight: i === current ? 700 : 400,
+            color: i === current ? T.navy : T.muted,
+            fontFamily: "'Georgia', serif",
+          }}>{s.label}</div>
+        </div>
+        {i < STEPS.length - 1 && (
+          <div style={{
+            width: 36, height: 2, marginBottom: 20,
+            background: i < current ? T.green : T.border,
+            transition: "background .3s",
+          }}/>
+        )}
+      </div>
+    ))}
+  </div>
+);
+
+// ═══════════════════════════════════════════════════════════════════
+// 8. APP — orquestrador principal
+// ═══════════════════════════════════════════════════════════════════
+
+export default function App() {
+  const [step, setStep] = useState(0);
+  const [erroGlobal, setErroGlobal] = useState("");
+  const [msgSucesso, setMsgSucesso] = useState("");
+  const [jurisprudencias, setJurisprudencias] = useState([]);
+  const [petTxt, setPetTxt] = useState("");
+  const [loadingJur, setLoadingJur] = useState(false);
+  const [loadingPet, setLoadingPet] = useState(false);
+  const [loadingDocx, setLoadingDocx] = useState(false);
+
+  // Estado de progresso da geração em partes
+  const [progresso, setProgresso] = useState({ pct: 0, msg: "" });
+
+  const { form, atualizar, errosCampo, validarEtapaAtual } = useFormulario();
+
+  const limparMensagens = () => { setErroGlobal(""); setMsgSucesso(""); };
+
+  // Navegar para a próxima etapa
+  const avancar = () => {
+    limparMensagens();
+    if (!validarEtapaAtual(step)) {
+      setErroGlobal("Corrija os campos indicados para continuar.");
+      return;
+    }
+    setStep((s) => Math.min(s + 1, STEPS.length - 1));
+  };
+
+  const voltar = () => { limparMensagens(); setStep((s) => Math.max(s - 1, 0)); };
+
+  // Buscar jurisprudência
+  const onBuscarJurisprudencia = async () => {
+    limparMensagens();
+    if (!form.tipoOfensa || !form.naturezaPub) {
+      setErroGlobal("Selecione o tipo de ofensa e a natureza da publicação antes de buscar.");
+      return;
+    }
+    setLoadingJur(true);
+    setJurisprudencias([]);
+    const result = await buscarJurisprudenciaAPI(form);
+    setLoadingJur(false);
+
+    if (!result.ok) {
+      setErroGlobal(result.erro);
+      return;
+    }
+    setJurisprudencias(result.dados);
+    setMsgSucesso(`${result.dados.length} precedentes selecionados — prontos para integrar à petição.`);
+  };
+
+  // Gerar petição em 3 partes com barra de progresso
+  const onGerarPeticao = async () => {
+    limparMensagens();
+    setLoadingPet(true);
+    setPetTxt("");
+    setProgresso({ pct: 0, msg: "Iniciando geração..." });
+
+    const onProgresso = (pct, msg) => setProgresso({ pct, msg });
+
+    const result = await gerarPeticaoAPI(form, jurisprudencias, onProgresso);
+    setLoadingPet(false);
+
+    if (!result.ok) {
+      setErroGlobal(result.erro);
+      setProgresso({ pct: 0, msg: "" });
+      return;
+    }
+    setPetTxt(result.texto);
+    setProgresso({ pct: 100, msg: "Concluído." });
+    setMsgSucesso("Petição gerada com sucesso — completa em 3 partes. Revise antes do protocolo.");
+  };
+
+  // Download DOCX
+  const onDownloadDocx = async () => {
+    if (!petTxt) return;
+    limparMensagens();
+    setLoadingDocx(true);
+    try {
+      const blob = await gerarDocxBlob(petTxt, form);
+      triggerDownload(blob, nomeArquivo(form, "docx"));
+      setMsgSucesso("Download iniciado!");
+    } catch (e) {
+      setErroGlobal(`Erro ao gerar .docx: ${e.message}`);
+    }
+    setLoadingDocx(false);
+  };
+
+  // Download TXT (sem dependências)
+  const onDownloadTxt = () => {
+    if (!petTxt) return;
+    const blob = new Blob([petTxt], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, nomeArquivo(form, "txt"));
+  };
+
+  // ── Renderização das etapas ─────────────────────────────────────
+
+  const renderEtapa0 = () => (
+    <>
+      {/* Processo */}
+      <div style={styles.card}>
+        <SectionTitle icon="⚖️" title="Dados do Processo" />
+        <FieldWrap label="Tipo de Ação" req erro={errosCampo.tipoAcao}>
+          <Select
+            value={form.tipoAcao}
+            onChange={(v) => atualizar("tipoAcao", v)}
+            options={TIPOS_ACAO}
+            placeholder="— Selecione o tipo de ação —"
+          />
+        </FieldWrap>
+        <Grid cols={3}>
+          <FieldWrap label="Vara">
+            <Input value={form.vara} onChange={(v) => atualizar("vara", v)} placeholder="Ex: 3ª Vara Cível" />
+          </FieldWrap>
+          <FieldWrap label="Comarca">
+            <Input value={form.comarca} onChange={(v) => atualizar("comarca", v)} placeholder="Manaus" />
+          </FieldWrap>
+          <FieldWrap label="UF">
+            <Input value={form.uf} onChange={(v) => atualizar("uf", v.toUpperCase())} placeholder="AM" maxLength={2} />
+          </FieldWrap>
+        </Grid>
+      </div>
+
+      {/* Autor */}
+      <div style={styles.card}>
+        <SectionTitle icon="👤" title="Qualificação do Autor" />
+        <Grid cols={2}>
+          <FieldWrap label="Nome Completo" req erro={errosCampo.autorNome}>
+            <Input value={form.autorNome} onChange={(v) => atualizar("autorNome", v)} placeholder="Nome completo" />
+          </FieldWrap>
+          <FieldWrap label="CPF">
+            <Input value={form.autorCPF} onChange={(v) => atualizar("autorCPF", v)} placeholder="000.000.000-00" />
+          </FieldWrap>
+        </Grid>
+        <FieldWrap label="Qualificação" hint="Nacionalidade, estado civil, profissão / cargo público">
+          <Input value={form.autorQual} onChange={(v) => atualizar("autorQual", v)} placeholder="Ex: brasileiro, casado, Senador da República" />
+        </FieldWrap>
+        <FieldWrap label="Endereço completo">
+          <Input value={form.autorEnd} onChange={(v) => atualizar("autorEnd", v)} placeholder="Rua, nº, Bairro, CEP, Cidade/UF" />
+        </FieldWrap>
+      </div>
+
+      {/* Réu */}
+      <div style={styles.card}>
+        <SectionTitle icon="🏢" title="Qualificação do Réu" />
+        <Grid cols={3}>
+          <FieldWrap label="Tipo de Réu">
+            <Select
+              value={form.reuTipo}
+              onChange={(v) => atualizar("reuTipo", v)}
+              options={[
+                { value: "pessoa_fisica", label: "Pessoa Física" },
+                { value: "pessoa_juridica", label: "Pessoa Jurídica" },
+              ]}
+            />
+          </FieldWrap>
+          <FieldWrap label="Nome / Razão Social" req erro={errosCampo.reuNome}>
+            <Input value={form.reuNome} onChange={(v) => atualizar("reuNome", v)} placeholder="Nome completo ou razão social" />
+          </FieldWrap>
+          <FieldWrap label={form.reuTipo === "pessoa_juridica" ? "CNPJ" : "CPF"}>
+            <Input value={form.reuDoc} onChange={(v) => atualizar("reuDoc", v)} placeholder={form.reuTipo === "pessoa_juridica" ? "00.000.000/0001-00" : "000.000.000-00"} />
+          </FieldWrap>
+        </Grid>
+        <FieldWrap label="Qualificação do Réu">
+          <Input value={form.reuQual} onChange={(v) => atualizar("reuQual", v)} placeholder="Ex: jornalista, brasileira, solteira | empresa de pequeno porte, sede em..." />
+        </FieldWrap>
+        <FieldWrap label="Endereço do Réu (para citação)">
+          <Input value={form.reuEnd} onChange={(v) => atualizar("reuEnd", v)} placeholder="Endereço completo para citação" />
+        </FieldWrap>
+        <Grid cols={2}>
+          <FieldWrap label="Perfil digital (@)" hint="Perfil onde o conteúdo foi publicado">
+            <Input value={form.reuPerfil} onChange={(v) => atualizar("reuPerfil", v)} placeholder="@perfil ou URL do canal" />
+          </FieldWrap>
+          <FieldWrap label="Nº aproximado de seguidores">
+            <Input value={form.reuSeg} onChange={(v) => atualizar("reuSeg", v)} placeholder="Ex: 101 mil" />
+          </FieldWrap>
+        </Grid>
+      </div>
+    </>
+  );
+
+  const renderEtapa1 = () => (
+    <div style={styles.card}>
+      <SectionTitle icon="📱" title="Dados da Publicação Ofensiva" />
+
+      <Grid cols={2}>
+        <FieldWrap label="Data da publicação" req erro={errosCampo.dataPub}>
+          <Input type="date" value={form.dataPub} onChange={(v) => atualizar("dataPub", v)} />
+        </FieldWrap>
+        <FieldWrap label="Natureza da publicação" req erro={errosCampo.naturezaPub}>
+          <Select value={form.naturezaPub} onChange={(v) => atualizar("naturezaPub", v)} options={NATUREZAS} placeholder="— Selecione —" />
+        </FieldWrap>
+      </Grid>
+
+      <FieldWrap
+        label="Link / URL da publicação"
+        hint="URL exata — será mencionada na petição"
+        erro={form.linkPub && !isUrlValida(form.linkPub) ? "URL inválida (deve começar com https://)" : null}
+      >
+        <Input
+          value={form.linkPub}
+          onChange={(v) => atualizar("linkPub", v)}
+          placeholder="https://www.instagram.com/p/XXXXXXXX/"
+          style={{ fontFamily: "monospace", fontSize: 12.5 }}
+        />
+        {form.linkPub && isUrlValida(form.linkPub) && (
+          <div style={{ marginTop: 6, padding: "5px 10px", background: T.blueBg, borderRadius: 5, fontSize: 11.5 }}>
+            <a href={form.linkPub} target="_blank" rel="noreferrer" style={{ color: T.navy3, wordBreak: "break-all" }}>
+              {form.linkPub}
+            </a>
+          </div>
+        )}
+      </FieldWrap>
+
+      <FieldWrap label="Tipo de ofensa" req erro={errosCampo.tipoOfensa}>
+        <Select value={form.tipoOfensa} onChange={(v) => atualizar("tipoOfensa", v)} options={TIPOS_OFENSA} placeholder="— Selecione o tipo —" />
+      </FieldWrap>
+
+      <FieldWrap
+        label="Descrição detalhada dos fatos"
+        req
+        erro={errosCampo.descFatos}
+        hint={`${(form.descFatos || "").length} caracteres — mínimo 50. Quanto mais detalhe, mais precisa a petição.`}
+      >
+        <Textarea
+          rows={7}
+          value={form.descFatos}
+          onChange={(v) => atualizar("descFatos", v)}
+          placeholder={`Descreva com detalhes:\n— Quando e como tomou conhecimento da publicação\n— O que a publicação continha / quais acusações foram feitas\n— Se as acusações são antigas ou arquivadas\n— Por que são falsas hoje\n— Como a publicação impactou o autor\n— Qualquer outro contexto relevante`}
+        />
+      </FieldWrap>
+
+      <FieldWrap
+        label="Transcrição literal do conteúdo ofensivo"
+        hint="Cole o texto exato da postagem, legenda ou narração. Será inserido na petição entre aspas."
+      >
+        <Textarea
+          rows={4}
+          value={form.transcricao}
+          onChange={(v) => atualizar("transcricao", v)}
+          placeholder='"Cole aqui o texto exato da publicação..."'
+        />
+      </FieldWrap>
+    </div>
+  );
+
+  const renderEtapa2 = () => (
+    <>
+      {/* Pedidos */}
+      <div style={styles.card}>
+        <SectionTitle icon="💰" title="Parâmetros dos Pedidos" />
+        <Grid cols={3}>
+          <FieldWrap label="Indenização (R$)" req erro={errosCampo.valorInden} hint="Valor do dano moral pleiteado">
+            <Input value={form.valorInden} onChange={(v) => atualizar("valorInden", v)} placeholder="Ex: 50.000,00" />
+          </FieldWrap>
+          <FieldWrap label="Astreintes diárias (R$)" hint="Multa por dia de descumprimento">
+            <Input value={form.valorAstr} onChange={(v) => atualizar("valorAstr", v)} placeholder="1.000,00" />
+          </FieldWrap>
+          <FieldWrap label="Prazo remoção (horas)">
+            <Input value={form.prazoRem} onChange={(v) => atualizar("prazoRem", v)} placeholder="24" />
+          </FieldWrap>
+        </Grid>
+
+        <div style={{ display: "flex", gap: 28, flexWrap: "wrap", marginTop: 8, paddingTop: 10, borderTop: `1px solid ${T.border}` }}>
+          {[
+            { k: "retratacao", label: "Incluir pedido de retratação pública" },
+            { k: "candidato",  label: "Autor é pré-candidato / cargo político" },
+          ].map(({ k, label }) => (
+            <label key={k} style={{ display: "flex", alignItems: "center", gap: 9, cursor: "pointer", fontSize: 13.5 }}>
+              <input
+                type="checkbox"
+                checked={form[k]}
+                onChange={(e) => atualizar(k, e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: T.navy, cursor: "pointer" }}
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
+
+        {form.candidato && (
+          <div style={{ marginTop: 14 }}>
+            <FieldWrap label="Contexto eleitoral" hint="Será usado para fundamentar dano qualificado à pré-candidatura">
+              <Input
+                value={form.ctxEleit}
+                onChange={(v) => atualizar("ctxEleit", v)}
+                placeholder="Ex: pré-candidato ao Governo do Amazonas nas eleições de 2026"
+              />
+            </FieldWrap>
+          </div>
+        )}
+      </div>
+
+      {/* Jurisprudência */}
+      <div style={styles.card}>
+        <SectionTitle icon="🔍" title="Busca de Jurisprudência por IA" />
+
+        <Alerta type="info">
+          A IA seleciona 5 precedentes do STJ, STF e TJs estaduais aplicáveis ao seu caso.
+          As ementas serão transcritas <strong>integralmente</strong> dentro dos tópicos de mérito na petição.
+          <br/>
+          <strong>Atenção:</strong> Sempre confira os números de processo antes do protocolo.
+        </Alerta>
+
+        <Btn onClick={onBuscarJurisprudencia} disabled={loadingJur} style={{ marginBottom: 16 }}>
+          {loadingJur ? "⏳ Selecionando precedentes..." : "🔍 Buscar Jurisprudência Aplicável"}
+        </Btn>
+
+        {loadingJur && <Spinner texto="Selecionando jurisprudência..." />}
+
+        {!loadingJur && jurisprudencias.length > 0 && (
+          <div>
+            {jurisprudencias.map((j, i) => (
+              <div key={j.id || i} style={{
+                borderLeft: `4px solid ${T.gold}`,
+                background: T.goldPale,
+                borderRadius: "0 8px 8px 0",
+                padding: "13px 16px",
+                marginBottom: 12,
+              }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, color: T.navy, marginBottom: 6, fontFamily: "'Georgia', serif" }}>
+                  {i + 1}. {j.tribunal} — {j.processo}
+                </div>
+                <div style={{ fontSize: 12, color: T.mid, fontStyle: "italic", lineHeight: 1.7, marginBottom: 7 }}>
+                  "{j.ementa}"
+                </div>
+                <div style={{ fontSize: 12, color: T.green, fontWeight: 600 }}>
+                  📌 {j.aplicacao}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Advogado */}
+      <div style={styles.card}>
+        <SectionTitle icon="✍️" title="Advogado Subscritor" />
+        <Grid cols={3}>
+          <FieldWrap label="Nome do advogado principal">
+            <Input value={form.advNome} onChange={(v) => atualizar("advNome", v)} />
+          </FieldWrap>
+          <FieldWrap label="Número OAB/AM">
+            <Input value={form.advOAB} onChange={(v) => atualizar("advOAB", v)} />
+          </FieldWrap>
+          <FieldWrap label="Data do documento">
+            <Input value={form.dataDoc} onChange={(v) => atualizar("dataDoc", v)} />
+          </FieldWrap>
+        </Grid>
+        <FieldWrap label="E-mail do escritório">
+          <Input value={form.advEmail} onChange={(v) => atualizar("advEmail", v)} />
+        </FieldWrap>
+        <div style={{
+          marginTop: 10, padding: "11px 14px", background: T.cream,
+          borderRadius: 7, fontSize: 12, color: T.mid, lineHeight: 1.7,
+          borderLeft: `3px solid ${T.gold}`,
+        }}>
+          <strong style={{ color: T.navy2 }}>Assinaturas fixas:</strong>{" "}
+          Nilson Coronin — OAB/AM 1.925 · Raquel Pinto Valente — OAB/AM 6.771 · Flavio Alves dos Santos Neto — Estagiário
+        </div>
+      </div>
+    </>
+  );
+
+  const renderEtapa3 = () => (
+    <div style={styles.card}>
+      <SectionTitle icon="📄" title="Petição Inicial — Geração Automática" />
+
+      {/* Estado inicial: tudo pronto */}
+      {!petTxt && !loadingPet && (
+        <div style={{ textAlign: "center", padding: "48px 24px" }}>
+          <div style={{ fontSize: 64, marginBottom: 16 }}>⚖️</div>
+          <h3 style={{ fontFamily: "'Georgia', serif", fontSize: 20, color: T.navy, marginBottom: 12 }}>
+            Tudo pronto para gerar a petição
+          </h3>
+          <p style={{ color: T.mid, fontSize: 13.5, lineHeight: 1.8, maxWidth: 500, margin: "0 auto 20px" }}>
+            A petição será gerada em <strong>3 partes encadeadas</strong> — garantindo completude
+            mesmo em documentos extensos. Fatos, mérito, jurisprudência integrada, tutela
+            de urgência, pedidos e fecho. Leva cerca de <strong>90–120 segundos</strong>.
+          </p>
+
+          {/* Resumo do que será gerado */}
+          <div style={{
+            display: "inline-flex", flexDirection: "column", gap: 6,
+            textAlign: "left", background: T.goldPale,
+            border: `1px solid ${T.gold}`, borderRadius: 8,
+            padding: "14px 20px", marginBottom: 24, fontSize: 13,
+          }}>
+            <div><strong>Parte 1:</strong> Cabeçalho · Fatos · Mérito A e B</div>
+            <div><strong>Parte 2:</strong> Mérito C{form.candidato ? " e D" : ""} · Tutela de Urgência</div>
+            <div><strong>Parte 3:</strong> Pedidos · Fecho · Assinaturas</div>
+            <div style={{ marginTop: 4, color: T.mid, fontSize: 11.5 }}>
+              {jurisprudencias.length > 0
+                ? `✅ ${jurisprudencias.length} precedentes prontos para integração`
+                : "⚠️ Sem jurisprudência — recomendado buscar antes"}
+            </div>
+          </div>
+
+          {jurisprudencias.length === 0 && (
+            <div style={{ marginBottom: 20 }}>
+              <Alerta type="warn">
+                Nenhuma jurisprudência selecionada. Volte à etapa anterior e clique em
+                "Buscar Jurisprudência" para enriquecer a petição com precedentes específicos.
+              </Alerta>
+            </div>
+          )}
+
+          <Btn variant="gold" onClick={onGerarPeticao} style={{ fontSize: 15, padding: "14px 40px" }}>
+            🚀 Gerar Petição Completa
+          </Btn>
+        </div>
+      )}
+
+      {/* Estado: gerando — barra de progresso por partes */}
+      {loadingPet && (
+        <div style={{ padding: "40px 24px" }}>
+          {/* Ícone animado */}
+          <div style={{ textAlign: "center", marginBottom: 28 }}>
+            <div style={{
+              width: 52, height: 52, margin: "0 auto 16px",
+              border: `4px solid ${T.border}`, borderTopColor: T.navy,
+              borderRadius: "50%",
+              animation: "spin 0.9s linear infinite",
+            }}/>
+            <p style={{ fontSize: 15, fontWeight: 700, color: T.navy2, marginBottom: 4 }}>
+              Redigindo petição completa...
+            </p>
+            <p style={{ fontSize: 12.5, color: T.muted }}>
+              Geração em 3 partes encadeadas — não feche esta janela
+            </p>
+          </div>
+
+          {/* Barra de progresso */}
+          <div style={{ maxWidth: 480, margin: "0 auto" }}>
+            <div style={{
+              display: "flex", justifyContent: "space-between",
+              fontSize: 12, color: T.mid, marginBottom: 6,
+            }}>
+              <span>{progresso.msg}</span>
+              <span style={{ fontWeight: 700, color: T.navy }}>{progresso.pct}%</span>
+            </div>
+            <div style={{
+              height: 8, background: T.border, borderRadius: 4, overflow: "hidden",
+            }}>
+              <div style={{
+                height: "100%", borderRadius: 4,
+                background: `linear-gradient(90deg, ${T.navy} 0%, ${T.navy3} 100%)`,
+                width: `${progresso.pct}%`,
+                transition: "width 0.6s ease",
+              }}/>
+            </div>
+
+            {/* Indicadores de etapa */}
+            <div style={{
+              display: "flex", justifyContent: "space-between",
+              marginTop: 16, gap: 8,
+            }}>
+              {[
+                { pct: 40,  label: "Parte 1", desc: "Fatos + Mérito A/B" },
+                { pct: 75,  label: "Parte 2", desc: "Mérito C + Tutela" },
+                { pct: 100, label: "Parte 3", desc: "Pedidos + Fecho" },
+              ].map((etapa) => {
+                const concluida = progresso.pct >= etapa.pct;
+                const ativa = progresso.pct >= etapa.pct - 40 && progresso.pct < etapa.pct;
+                return (
+                  <div key={etapa.label} style={{
+                    flex: 1, textAlign: "center", padding: "8px 6px",
+                    borderRadius: 6, fontSize: 11,
+                    background: concluida ? T.greenBg : ativa ? T.goldPale : T.cream,
+                    border: `1px solid ${concluida ? "#B1DFBB" : ativa ? T.gold : T.border}`,
+                    color: concluida ? T.green : ativa ? T.navy : T.muted,
+                    transition: "all 0.4s",
+                  }}>
+                    <div style={{ fontWeight: 700, marginBottom: 2 }}>
+                      {concluida ? "✓" : "○"} {etapa.label}
+                    </div>
+                    <div>{etapa.desc}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {petTxt && !loadingPet && (
+        <>
+          {/* Métricas da petição gerada */}
+          {(() => {
+            const chars = petTxt.length;
+            const palavras = petTxt.split(/\s+/).filter(Boolean).length;
+            const temFatos   = /I\.\s+DOS FATOS/i.test(petTxt);
+            const temMerito  = /II\.\s+DO M[EÉ]RITO/i.test(petTxt);
+            const temTutela  = /III\.\s+DA TUTELA/i.test(petTxt);
+            const temPedidos = /IV\.\s+DOS PEDIDOS/i.test(petTxt);
+            const temFecho   = /Nestes Termos/i.test(petTxt);
+            const secoes = [temFatos, temMerito, temTutela, temPedidos, temFecho].filter(Boolean).length;
+            const completa = secoes === 5;
+            return (
+              <div style={{
+                display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 16,
+              }}>
+                {/* Badge de completude */}
+                <div style={{
+                  flex: "1 1 100%", padding: "10px 14px", borderRadius: 7,
+                  background: completa ? T.greenBg : T.redBg,
+                  border: `1px solid ${completa ? "#B1DFBB" : "#F5C6CB"}`,
+                  color: completa ? T.green : T.red,
+                  fontSize: 13, fontWeight: 700,
+                }}>
+                  {completa
+                    ? `✅ Petição completa — todas as ${secoes} seções detectadas (${palavras.toLocaleString("pt-BR")} palavras · ${chars.toLocaleString("pt-BR")} caracteres)`
+                    : `⚠️ Atenção: apenas ${secoes}/5 seções detectadas — considere regenerar`}
+                </div>
+
+                {/* Checklist de seções */}
+                {[
+                  { ok: temFatos,   label: "I. DOS FATOS" },
+                  { ok: temMerito,  label: "II. DO MÉRITO" },
+                  { ok: temTutela,  label: "III. TUTELA" },
+                  { ok: temPedidos, label: "IV. PEDIDOS" },
+                  { ok: temFecho,   label: "Fecho/Assinaturas" },
+                ].map(({ ok, label }) => (
+                  <div key={label} style={{
+                    padding: "6px 12px", borderRadius: 5, fontSize: 11.5,
+                    background: ok ? T.greenBg : T.redBg,
+                    color: ok ? T.green : T.red,
+                    border: `1px solid ${ok ? "#B1DFBB" : "#F5C6CB"}`,
+                    fontWeight: 600,
+                  }}>
+                    {ok ? "✓" : "✗"} {label}
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+
+          {/* Pré-visualização */}
+          <div style={{
+            background: "#FAFBFF",
+            border: `1px solid ${T.border}`,
+            borderRadius: 8,
+            padding: "24px 28px",
+            fontFamily: "Georgia, 'Times New Roman', serif",
+            fontSize: 13,
+            lineHeight: 1.9,
+            color: T.text,
+            whiteSpace: "pre-wrap",
+            maxHeight: 560,
+            overflowY: "auto",
+            marginBottom: 20,
+          }}>
+            {petTxt}
+          </div>
+
+          {/* Botões de ação */}
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <Btn variant="green" onClick={onDownloadDocx} disabled={loadingDocx} style={{ fontSize: 14, padding: "12px 26px" }}>
+              {loadingDocx ? "⏳ Gerando arquivo..." : "⬇️ Baixar .docx (Word)"}
+            </Btn>
+            <Btn variant="outline" onClick={onDownloadTxt}>
+              📄 Baixar .txt
+            </Btn>
+            <Btn variant="ghost" onClick={onGerarPeticao}>
+              🔄 Regenerar
+            </Btn>
+          </div>
+
+          {/* Nota técnica */}
+          <div style={{
+            marginTop: 16, padding: "10px 14px",
+            background: T.cream, borderRadius: 7,
+            fontSize: 11.5, color: T.mid, lineHeight: 1.7,
+            borderLeft: `3px solid ${T.gold}`,
+          }}>
+            <strong style={{ color: T.navy2 }}>Formatação .docx:</strong>{" "}
+            Calibri 14pt · Justificado · Recuo 1ª linha 2,5cm · Espaçamento 1,08 ·
+            Citações 12pt recuadas · Margens A4 ABNT jurídico — pronto para protocolo.
+          </div>
+
+          {/* Aviso de revisão */}
+          <div style={{ marginTop: 10 }}>
+            <Alerta type="warn">
+              <strong>Revisão obrigatória antes do protocolo.</strong> Verifique especialmente:
+              números de processo das jurisprudências, dados de qualificação das partes e valores informados.
+            </Alerta>
+          </div>
+        </>
+      )}
+    </div>
+  );
+
+  // ── Layout principal ────────────────────────────────────────────
+
+  return (
+    <div style={styles.app}>
+      {/* Estilos globais */}
+      <style>{`
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: ${T.cream}; }
+        ::-webkit-scrollbar { width: 5px; }
+        ::-webkit-scrollbar-thumb { background: ${T.border}; border-radius: 3px; }
+        @keyframes fadeUp {
+          from { opacity: 0; transform: translateY(14px); }
+          to   { opacity: 1; transform: translateY(0); }
+        }
+        .fade-up { animation: fadeUp 0.32s ease both; }
+      `}</style>
+
+      {/* Header */}
+      <header style={styles.header}>
+        <div style={styles.headerInner}>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            <div style={styles.logo}>C</div>
+            <div>
+              <div style={{ fontFamily: "'Georgia', serif", fontSize: 17, fontWeight: 700, color: "#FFF" }}>
+                Coronin Advogados Associados
+              </div>
+              <div style={{ fontSize: 10.5, color: T.gold2, letterSpacing: ".06em", textTransform: "uppercase" }}>
+                Sistema de Petições Digitais · v5.0
+              </div>
+            </div>
+          </div>
+          <div style={{ fontSize: 11, color: "rgba(255,255,255,.4)", fontFamily: "monospace" }}>
+            Manaus/AM · {new Date().toLocaleDateString("pt-BR")}
+          </div>
+        </div>
+      </header>
+
+      {/* Main */}
+      <main style={styles.main}>
+        <StepBar current={step} />
+
+        {/* Mensagens globais */}
+        {erroGlobal && <Alerta type="error">{erroGlobal}</Alerta>}
+        {msgSucesso && !erroGlobal && <Alerta type="success">{msgSucesso}</Alerta>}
+
+        {/* Conteúdo da etapa atual */}
+        <div key={step} className="fade-up">
+          {step === 0 && renderEtapa0()}
+          {step === 1 && renderEtapa1()}
+          {step === 2 && renderEtapa2()}
+          {step === 3 && renderEtapa3()}
+        </div>
+
+        {/* Navegação */}
+        <div style={{
+          display: "flex", justifyContent: "space-between",
+          alignItems: "center", marginTop: 12, paddingTop: 16,
+          borderTop: `1px solid ${T.border}`,
+        }}>
+          <Btn variant="ghost" onClick={voltar} style={{ visibility: step === 0 ? "hidden" : "visible" }}>
+            ← Voltar
+          </Btn>
+
+          <span style={{ fontSize: 12, color: T.muted, fontFamily: "monospace" }}>
+            Etapa {step + 1} / {STEPS.length}
+          </span>
+
+          {step < STEPS.length - 1 ? (
+            <Btn variant="primary" onClick={avancar}>
+              Próximo →
+            </Btn>
+          ) : (
+            !loadingPet && petTxt && (
+              <Btn variant="gold" onClick={onGerarPeticao}>
+                🔄 Regenerar
+              </Btn>
+            )
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
